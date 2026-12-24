@@ -1,236 +1,147 @@
+import argparse
+import hashlib
+import hmac
 import json
-import os
+import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
-import bill_breaker
+import bill_breaker as bb
 
 
-class ParseSizeTests(unittest.TestCase):
-    def test_parses_integer_bytes(self):
-        self.assertEqual(bill_breaker.parse_size("123"), 123)
-
-    def test_parses_binary_units(self):
-        self.assertEqual(bill_breaker.parse_size("1 KiB"), 1024)
-        self.assertEqual(bill_breaker.parse_size("2 MiB"), 2 * 1024**2)
-        self.assertEqual(bill_breaker.parse_size("3 GiB"), 3 * 1024**3)
-
-    def test_parses_decimal_units(self):
-        self.assertEqual(bill_breaker.parse_size("1 KB"), 1000)
-        self.assertEqual(bill_breaker.parse_size("1 MB"), 1000**2)
-        self.assertEqual(bill_breaker.parse_size("1 GB"), 1000**3)
-
-    def test_rejects_negative_or_malformed_values(self):
-        for value in ("-1", "1 XB", "not-a-size", ""):
-            with self.subTest(value=value):
-                with self.assertRaises((TypeError, ValueError)):
-                    bill_breaker.parse_size(value)
-
-
-class ReadInterfaceBytesTests(unittest.TestCase):
-    PROC_NET_DEV = """\
-Inter-| Receive                                                | Transmit
- face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
-  lo: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0
-eth0: 3000 30 0 0 0 0 0 0 4000 40 0 0 0 0 0 0
-"""
-
-    def test_reads_transmitted_bytes_for_named_interface(self):
-        with mock.patch("builtins.open", mock.mock_open(read_data=self.PROC_NET_DEV)):
-            self.assertEqual(bill_breaker.read_interface_bytes("eth0"), 4000)
-
-    def test_strips_interface_whitespace(self):
-        data = self.PROC_NET_DEV.replace("eth0:", " eth0 :")
-        with mock.patch("builtins.open", mock.mock_open(read_data=data)):
-            self.assertEqual(bill_breaker.read_interface_bytes("eth0"), 4000)
-
-    def test_missing_interface_raises(self):
-        with mock.patch("builtins.open", mock.mock_open(read_data=self.PROC_NET_DEV)):
-            with self.assertRaises((KeyError, ValueError, OSError)):
-                bill_breaker.read_interface_bytes("wlan0")
-
-
-class CalculateUsageTests(unittest.TestCase):
-    def test_first_sample_counts_current_counter(self):
-        self.assertEqual(
-            bill_breaker.calculate_usage(previous_bytes=None, current_bytes=900),
-            (900, 900),
+class TestBillBreaker(unittest.TestCase):
+    def test_merge_deep_nested_config(self):
+        merged = bb.merge(
+            bb.DEFAULT_CONFIG,
+            {"egress": {"monthly_gib_cap": 195.0}, "breaker": {"action": "command", "command": "echo tripped"}},
         )
+        self.assertEqual(merged["egress"]["monthly_gib_cap"], 195.0)
+        self.assertEqual(merged["egress"]["warn_percent"], 80)
+        self.assertEqual(merged["breaker"]["action"], "command")
+        self.assertEqual(merged["ai"]["daily_usd_cap"], 20.0)
 
-    def test_adds_counter_delta_to_existing_total(self):
-        self.assertEqual(
-            bill_breaker.calculate_usage(
-                previous_bytes=1000,
-                current_bytes=1300,
-                total_bytes=5000,
-            ),
-            (1300, 5300),
+    def test_vnstat_bytes_parses_current_month_and_filters_interface(self):
+        month, _ = bb.period()
+        year, mon = map(int, month.split("-"))
+        sample = json.dumps({
+            "interfaces": [
+                {"name": "eth0", "traffic": {"monthly": [{"date": {"year": year, "month": mon}, "tx": 1024 * 1024}]}},
+                {"name": "lo", "traffic": {"monthly": [{"date": {"year": year, "month": mon}, "tx": 9999999}]}},
+            ]
+        })
+        with mock.patch.object(bb, "command_output", return_value=sample):
+            self.assertEqual(bb.vnstat_bytes(["eth0"]), 1024 * 1024)
+            self.assertEqual(bb.vnstat_bytes([]), 1024 * 1024 + 9999999)
+            self.assertIsNone(bb.vnstat_bytes(["ens99"]))
+
+    def test_proc_bytes_parses_tx_column(self):
+        fake_dev = (
+            "Inter-|   Receive |  Transmit\n"
+            " face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n"
+            "  eth0: 100 1 0 0 0 0 0 0 5000 10 0 0 0 0 0 0\n"
+            "    lo: 50  1 0 0 0 0 0 0 900  2  0 0 0 0 0 0\n"
         )
+        with mock.patch.object(pathlib.Path, "read_text", return_value=fake_dev):
+            self.assertEqual(bb.proc_bytes(["eth0"]), 5000)
+            self.assertEqual(bb.proc_bytes([]), 5900)
 
-    def test_counter_reset_does_not_subtract_usage(self):
-        self.assertEqual(
-            bill_breaker.calculate_usage(
-                previous_bytes=9000,
-                current_bytes=100,
-                total_bytes=12000,
-            ),
-            (100, 12000),
+    def test_read_costs_sums_direct_and_token_derived_costs(self):
+        month, day = bb.period()
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = pathlib.Path(tmp) / "usage.jsonl"
+            entries = [
+                {"timestamp": f"{day}T08:00:00Z", "cost_usd": 1.25},
+                {"timestamp": f"{day}T09:00:00Z", "usage": {"input_tokens": 1000, "output_tokens": 2000}},
+                {"timestamp": f"{month}-01T00:00:00Z", "cost_usd": 3.00},
+                {"timestamp": "2020-01-01T00:00:00Z", "cost_usd": 99.00},
+            ]
+            log_file.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+            daily, monthly = bb.read_costs([str(log_file)], (0.001, 0.002))
+            expected_day_extra = 3.00 if day == f"{month}-01" else 0.0
+            self.assertAlmostEqual(daily, 1.25 + 0.005 + expected_day_extra, places=6)
+            self.assertAlmostEqual(monthly, 1.25 + 0.005 + 3.00, places=6)
+
+    def test_breaker_respects_dry_run_and_arm_flag(self):
+        cfg = bb.merge(bb.DEFAULT_CONFIG, {"breaker": {"action": "command", "command": "echo trip"}})
+        with mock.patch.object(subprocess, "run") as mock_run:
+            self.assertEqual(bb.breaker(cfg, dry=True, arm=True), "not executed")
+            self.assertEqual(bb.breaker(cfg, dry=False, arm=False), "not executed")
+            mock_run.assert_not_called()
+            self.assertEqual(bb.breaker(cfg, dry=False, arm=True), "executed")
+            mock_run.assert_called_once_with(["echo", "trip"], check=False)
+
+    def test_notify_signs_webhook_with_hmac_sha256(self):
+        cfg = bb.merge(
+            bb.DEFAULT_CONFIG,
+            {"notifications": {"webhook_url": "https://example.invalid/hook", "webhook_secret": "top-secret"}},
         )
+        captured = {}
 
-    def test_rejects_negative_counters(self):
-        with self.assertRaises((TypeError, ValueError)):
-            bill_breaker.calculate_usage(previous_bytes=-1, current_bytes=10)
+        def fake_urlopen(req, timeout=15):
+            captured["url"] = req.full_url
+            captured["sig"] = req.get_header("X-bill-breaker-signature")
+            captured["data"] = req.data
+            return mock.MagicMock()
 
+        with mock.patch.object(bb.urllib.request, "urlopen", side_effect=fake_urlopen):
+            bb.notify(cfg, "egress_warn threshold breached")
 
-class ShouldTripTests(unittest.TestCase):
-    def test_trips_at_egress_limit(self):
-        self.assertTrue(
-            bill_breaker.should_trip(
-                egress_bytes=100,
-                egress_limit_bytes=100,
-                cost_usd=0,
-                cost_limit_usd=None,
+        expected_sig = "sha256=" + hmac.new(b"top-secret", captured["data"], hashlib.sha256).hexdigest()
+        self.assertEqual(captured["url"], "https://example.invalid/hook")
+        self.assertEqual(captured["sig"], expected_sig)
+
+    def test_check_trips_once_per_day_and_deduplicates(self):
+        cfg = bb.merge(
+            bb.DEFAULT_CONFIG,
+            {
+                "egress": {"monthly_gib_cap": 100.0, "warn_percent": 80, "break_percent": 95},
+                "ai": {"daily_usd_cap": 10.0, "monthly_usd_cap": 100.0},
+                "breaker": {"action": "command", "command": "echo trip"},
+            },
+        )
+        state = {}
+        args = argparse.Namespace(dry_run=True, arm_breaker=False)
+        with mock.patch.object(bb, "vnstat_bytes", return_value=int(96 * (1024 ** 3))), \
+             mock.patch.object(bb, "read_costs", return_value=(12.5, 25.0)), \
+             mock.patch.object(bb, "fetch_costs", return_value=(0.0, 0.0)), \
+             mock.patch.object(bb, "notify") as mock_notify, \
+             mock.patch.object(bb, "breaker") as mock_breaker:
+            metrics, events = bb.check(cfg, state, args)
+            self.assertAlmostEqual(metrics["egress_gib"], 96.0, places=2)
+            self.assertEqual(len(events), 3)  # egress_warn, egress_break, ai_daily_break
+            self.assertEqual(mock_notify.call_count, 3)
+            mock_breaker.assert_called_once()
+
+            # Second check on the same day should deduplicate already-fired events
+            _, events_again = bb.check(cfg, state, args)
+            self.assertEqual(events_again, [])
+
+    def test_cli_init_config_and_check_once_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = pathlib.Path(tmp) / "breaker.json"
+            state_path = pathlib.Path(tmp) / "state.json"
+            init_proc = subprocess.run(
+                [sys.executable, str(pathlib.Path(bb.__file__).resolve()), "--config", str(cfg_path), "--init-config"],
+                capture_output=True, text=True, check=True,
             )
-        )
+            self.assertTrue(cfg_path.exists())
+            self.assertIn("breaker.json", init_proc.stdout)
 
-    def test_trips_at_cost_limit(self):
-        self.assertTrue(
-            bill_breaker.should_trip(
-                egress_bytes=0,
-                egress_limit_bytes=None,
-                cost_usd=2.5,
-                cost_limit_usd=2.5,
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            data["state_file"] = str(state_path)
+            cfg_path.write_text(json.dumps(data), encoding="utf-8")
+
+            run_proc = subprocess.run(
+                [sys.executable, str(pathlib.Path(bb.__file__).resolve()), "--config", str(cfg_path), "--check-once", "--dry-run", "--json"],
+                capture_output=True, text=True, check=True,
             )
-        )
-
-    def test_does_not_trip_below_limits(self):
-        self.assertFalse(
-            bill_breaker.should_trip(
-                egress_bytes=99,
-                egress_limit_bytes=100,
-                cost_usd=1.0,
-                cost_limit_usd=2.0,
-            )
-        )
-
-    def test_either_limit_can_trip(self):
-        self.assertTrue(
-            bill_breaker.should_trip(
-                egress_bytes=0,
-                egress_limit_bytes=100,
-                cost_usd=2.0,
-                cost_limit_usd=1.0,
-            )
-        )
-
-    def test_no_configured_limit_does_not_trip(self):
-        self.assertFalse(
-            bill_breaker.should_trip(
-                egress_bytes=1000,
-                egress_limit_bytes=None,
-                cost_usd=1000,
-                cost_limit_usd=None,
-            )
-        )
-
-
-class LoadConfigTests(unittest.TestCase):
-    def test_loads_valid_json_configuration(self):
-        config = {
-            "interface": "eth0",
-            "period": "2025-01",
-            "egress_limit_bytes": 1000,
-            "state_file": "/tmp/bill-breaker-state.json",
-            "trip_command": ["echo", "tripped"],
-        }
-        with tempfile.TemporaryDirectory() as tempdir:
-            path = Path(tempdir) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-
-            loaded = bill_breaker.load_config(path)
-
-        self.assertEqual(loaded["interface"], "eth0")
-        self.assertEqual(loaded["egress_limit_bytes"], 1000)
-        self.assertEqual(loaded["trip_command"], ["echo", "tripped"])
-
-    def test_rejects_invalid_json(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            path = Path(tempdir) / "config.json"
-            path.write_text("{invalid", encoding="utf-8")
-
-            with self.assertRaises((ValueError, json.JSONDecodeError)):
-                bill_breaker.load_config(path)
-
-    def test_rejects_missing_interface(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            path = Path(tempdir) / "config.json"
-            path.write_text(
-                json.dumps({"state_file": "/tmp/state.json"}),
-                encoding="utf-8",
-            )
-
-            with self.assertRaises((KeyError, ValueError)):
-                bill_breaker.load_config(path)
-
-
-class MainTests(unittest.TestCase):
-    def test_main_returns_zero_when_below_limits(self):
-        config = {
-            "interface": "eth0",
-            "period": "test-period",
-            "egress_limit_bytes": 1000,
-            "state_file": "/tmp/state.json",
-            "trip_command": ["echo", "tripped"],
-        }
-
-        with mock.patch.object(bill_breaker, "load_config", return_value=config), \
-             mock.patch.object(bill_breaker, "read_interface_bytes", return_value=10), \
-             mock.patch.object(bill_breaker, "should_trip", return_value=False), \
-             mock.patch.object(bill_breaker.subprocess, "run") as run:
-            result = bill_breaker.main(["--config", "/unused/config.json"])
-
-        self.assertEqual(result, 0)
-        run.assert_not_called()
-
-    def test_main_runs_trip_command_when_limit_is_crossed(self):
-        config = {
-            "interface": "eth0",
-            "period": "test-period",
-            "egress_limit_bytes": 1,
-            "state_file": "/tmp/state.json",
-            "trip_command": ["echo", "tripped"],
-        }
-
-        with mock.patch.object(bill_breaker, "load_config", return_value=config), \
-             mock.patch.object(bill_breaker, "read_interface_bytes", return_value=10), \
-             mock.patch.object(bill_breaker, "should_trip", return_value=True), \
-             mock.patch.object(bill_breaker.subprocess, "run") as run:
-            result = bill_breaker.main(["--config", "/unused/config.json"])
-
-        self.assertEqual(result, 0)
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], ["echo", "tripped"])
-        self.assertFalse(run.call_args.kwargs.get("shell", False))
-
-    def test_main_does_not_run_empty_trip_command(self):
-        config = {
-            "interface": "eth0",
-            "period": "test-period",
-            "egress_limit_bytes": 1,
-            "state_file": "/tmp/state.json",
-            "trip_command": [],
-        }
-
-        with mock.patch.object(bill_breaker, "load_config", return_value=config), \
-             mock.patch.object(bill_breaker, "read_interface_bytes", return_value=10), \
-             mock.patch.object(bill_breaker, "should_trip", return_value=True), \
-             mock.patch.object(bill_breaker.subprocess, "run") as run:
-            result = bill_breaker.main(["--config", "/unused/config.json"])
-
-        self.assertEqual(result, 0)
-        run.assert_not_called()
+            payload = json.loads(run_proc.stdout)
+            self.assertIn("metrics", payload)
+            self.assertIn("events", payload)
+            self.assertTrue(state_path.exists())
 
 
 if __name__ == "__main__":
