@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   unittest:
-    name: Python ${{ matrix.python-version }} unit tests
+    name: Python ${{ matrix.python-version }} CI
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -26,8 +26,33 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Compile check
-        run: python -m py_compile bill_breaker.py
+      - name: Compile check all Python files
+        run: python -m py_compile bill_breaker.py bill_breaker_pkg/*.py scripts/verify-webhook-sig.py tests/*.py
+
+      - name: Shell syntax check (install-systemd.sh)
+        run: bash -n scripts/install-systemd.sh
 
       - name: Run standard-library unittest suite
         run: python -m unittest discover -s tests -v
+
+      - name: Validate example configurations
+        run: |
+          for cfg in examples/*.json; do
+            echo "Validating ${cfg}..."
+            python bill_breaker.py --config "${cfg}" --validate-config
+          done
+
+      - name: CLI end-to-end smoke test
+        run: |
+          tmp_dir="$(mktemp -d)"
+          cfg_path="${tmp_dir}/config.json"
+          state_path="${tmp_dir}/state.json"
+          prom_path="${tmp_dir}/metrics.prom"
+
+          python bill_breaker.py --config "${cfg_path}" --init-config --preset gcp-free-195g
+          python -c "import json, pathlib; p = pathlib.Path('${cfg_path}'); d = json.loads(p.read_text()); d['state_file'] = '${state_path}'; p.write_text(json.dumps(d, indent=2))"
+          python bill_breaker.py --config "${cfg_path}" --validate-config
+          python bill_breaker.py --config "${cfg_path}" --check-once --dry-run --json --prom-out "${prom_path}" | python -c "import json, sys; r = json.load(sys.stdin); assert 'metrics' in r and 'status' in r"
+          test -s "${prom_path}"
+          python bill_breaker.py --config "${cfg_path}" --status
+          rm -rf "${tmp_dir}"

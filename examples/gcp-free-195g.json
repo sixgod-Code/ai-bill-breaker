@@ -1,0 +1,52 @@
+{
+  "egress": {
+    "interfaces": [],
+    "exclude_interfaces": [
+      "lo",
+      "docker*",
+      "veth*",
+      "br-*",
+      "virbr*",
+      "tailscale*",
+      "wg*",
+      "tun*"
+    ],
+    "direction": "tx",
+    "monthly_gib_cap": 200.0,
+    "warn_percent": 80,
+    "break_percent": 97.5,
+    "forecast_warn_percent": 100,
+    "billing_cycle_day": 1
+  },
+  "ai": {
+    "log_paths": [],
+    "usage_urls": [],
+    "providers": [],
+    "daily_usd_cap": 0.0,
+    "monthly_usd_cap": 0.0,
+    "warn_percent": 80
+  },
+  "notifications": {
+    "webhook_url": "${BILL_BREAKER_WEBHOOK_URL}",
+    "webhook_secret": "${BILL_BREAKER_WEBHOOK_SECRET}",
+    "telegram_bot_token": "${TELEGRAM_BOT_TOKEN}",
+    "telegram_chat_id": "${TELEGRAM_CHAT_ID}",
+    "discord_webhook_url": "${DISCORD_WEBHOOK_URL}",
+    "slack_webhook_url": "",
+    "ntfy_url": "",
+    "ntfy_token": "",
+    "timeout_seconds": 15,
+    "retries": 2,
+    "notify_on_recovery": true
+  },
+  "breaker": {
+    "action": "poweroff",
+    "actions": [],
+    "poweroff_delay_seconds": 60,
+    "cooldown_seconds": 3600
+  },
+  "state_file": "/var/lib/ai-bill-breaker/state.json",
+  "interval_seconds": 300,
+  "hostname": "",
+  "prom_output_path": ""
+}
